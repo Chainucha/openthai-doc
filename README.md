@@ -8,6 +8,23 @@ intended one, but any OCR that gives words with boxes works.
 
 ## Use
 
+With openthai-line-ocr, pass `readPage`'s result straight in:
+
+```ts
+import { readPage } from "openthai-line-ocr";
+import { readDocument } from "openthai-doc";
+
+const page = await readPage(image, models, { keepImage: true });
+const doc = readDocument(page);
+doc.markdown; // the page, tables as HTML
+doc.tables;   // cell grids, in the pixels of page.upright
+```
+
+Tables are found on the upright image the OCR read (turned and deskewed), so a page scanned sideways or skewed gives
+the same tables as a straight one. Any OCR that returns the same shape (`OcrPage`) works.
+
+With your own image and boxes, call the steps yourself:
+
 ```ts
 import { detectTables, grayFromRgb, place, textLayer, toMarkdown } from "openthai-doc";
 
@@ -39,6 +56,10 @@ The full rules are in the comment at the top of `src/tables.ts`.
 `{ page: <image path>, lines: [{ text, bbox, words: [{ text, bbox }] }] }`). It writes one `.md` and one `.tables.json`
 per page.
 
+`npm run check-pages -- <openthai-line-ocr dir> <model dir> [--expect=<dir>] <page.png ...>` runs the real OCR into
+`readDocument` on each page as given, turned 90/180/270 degrees and skewed +4/-3 degrees, and reports whether the
+tables match the straight page. `--expect` also compares the straight page's Markdown with bench output.
+
 The test pages and their typed truth are internal documents. They stay outside this repo, and are scored there.
 Only synthetic or redacted pages may be committed here.
 
@@ -46,9 +67,8 @@ Only synthetic or redacted pages may be committed here.
 
 - [x] Moved from the bake-off (`layoutnet/server/engines/rules.ts`, `place.ts`). Output is byte-for-byte the same on
       all 32 bake-off pages, with and without `list`.
-- [ ] openthai-line-ocr returns its corrected image and the page-to-image matrix (`upright`), so tables are detected on
-      rotated and deskewed pages.
-- [ ] `readDocument(image, models)`: OCR, tables, placement and Markdown in one call.
+- [x] openthai-line-ocr returns its upright image and the page-to-upright matrix (Chainucha/openthai-line-ocr#1).
+- [x] `readDocument(page)`: tables, placement and Markdown from one OCR result, on the upright image.
 - [ ] Known gaps: tables with no lines and no shaded header; faint grey rules; white rules on a dark header; a totals
       box touching the item table; wrapped descriptions read as extra rows.
 
