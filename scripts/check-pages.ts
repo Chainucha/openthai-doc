@@ -6,9 +6,15 @@
 // openthai-line-ocr is not a dependency of this repo: pass the folder of a checkout (with node_modules installed).
 // Pages stay where they are; nothing is copied in here.
 //
-// Usage: npm run check-pages -- <openthai-line-ocr dir> <model dir> [--expect=<dir>] <page.png ...>
+// With --save=<dir>, each variant's upright image and its OCR lines (in upright pixels) are written to <dir> as
+// <stem>~<variant>.png and .json, the cache format scripts/bench.ts reads, so the variants can be re-scored without
+// the OCR.
+//
+// With --straight, only the page as given is read (saved as <stem>.png/.json, no variant suffix).
+//
+// Usage: npm run check-pages -- <openthai-line-ocr dir> <model dir> [--expect=<dir>] [--save=<dir>] [--straight] <page.png ...>
 
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, extname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -17,6 +23,9 @@ import { type OcrPage, readDocument } from "../src/index.js";
 
 const args = process.argv.slice(2);
 const expect = args.find((a) => a.startsWith("--expect="))?.slice(9);
+const save = args.find((a) => a.startsWith("--save="))?.slice(7);
+if (save) mkdirSync(save, { recursive: true });
+const straight = args.includes("--straight");
 const [ocrDir, modelDir, ...pages] = args.filter((a) => !a.startsWith("--"));
 if (!ocrDir || !modelDir || !pages.length) throw new Error("usage: npm run check-pages -- <openthai-line-ocr dir> <model dir> [--expect=<dir>] <page.png ...>");
 
@@ -39,12 +48,20 @@ for (const p of pages) {
   const stem = basename(p, extname(p));
   console.log(stem);
   let ref = "";
-  for (const [name, turn] of variants) {
+  for (const [name, turn] of straight ? variants.slice(0, 1) : variants) {
     const png = await turn(sharp(p).removeAlpha()).png().toBuffer();
     const { data, info } = await sharp(png).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
     const page: OcrPage & { rotation: number } = await ocr.readPage(
       { data: new Uint8Array(data.buffer, data.byteOffset, data.length), width: info.width, height: info.height }, models, { keepImage: true });
     const doc = readDocument(page);
+    if (save) {
+      const { data: bgr, width, height } = page.upright, rgb = Buffer.alloc(bgr.length);
+      for (let i = 0; i < bgr.length; i += 3) { rgb[i] = bgr[i + 2]; rgb[i + 1] = bgr[i + 1]; rgb[i + 2] = bgr[i]; }
+      const out = join(save, straight ? stem : `${stem}~${name.replace(/^as given$/, "r0").replace(/^turned /, "r").replace(/ /g, "")}`);
+      await sharp(rgb, { raw: { width, height, channels: 3 } }).png().toFile(`${out}.png`);
+      writeFileSync(`${out}.json`, JSON.stringify({ page: `${out}.png`, width, height,
+        lines: doc.text.lines.map((l) => ({ text: l.text, bbox: l.box, words: l.words.map((w) => ({ text: w.text, bbox: w.box })) })) }));
+    }
     const shapes = doc.tables.map((t) => `${t.rows}x${t.cols}`).join(" ") || "none";
     let note = "";
     if (name === "as given") {

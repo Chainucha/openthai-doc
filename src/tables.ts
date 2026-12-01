@@ -17,14 +17,24 @@
 
 import type { Box, Cell, Gray, Table, TextLayer, TextWord } from "./types.js";
 
-export type TableOptions = { list?: boolean };
+export type TableOptions = {
+  list?: boolean;
+  /**
+   * How much darker than the pixels D away on both sides a line pixel must be (0-255). Default 12, provisional: it
+   * finds rules as faint as grey 225 on white. On the 32 bench pages everything was right only between 12 and 15
+   * (over 15 faint rules are missed, at 10 a spurious border appears), so it needs calibrating on more pages.
+   */
+  contrast?: number;
+  /** Also find tables from text alignment alone (no rules, no shaded header). Default true. */
+  aligned?: boolean;
+};
 
-const T = 40, D = 4, G = 4;
+const D = 4, G = 4;
 
 interface Seg { pos: number; a: number; b: number } // horizontal: pos = y, a..b = x; vertical: pos = x, a..b = y
 
 /** Line segments in one direction. horizontal: scan rows, contrast against pixels above/below. */
-function segments(g: Uint8Array, w: number, h: number, horizontal: boolean, minLen: number): { long: Seg[]; short: Seg[] } {
+function segments(g: Uint8Array, w: number, h: number, horizontal: boolean, minLen: number, T: number): { long: Seg[]; short: Seg[] } {
   const [outer, inner] = horizontal ? [h, w] : [w, h];
   const at = (o: number, i: number) => (horizontal ? g[o * w + i] : g[i * w + o]);
   const runs: Seg[] = [];
@@ -131,6 +141,11 @@ function ruledTables(H: Seg[], V: Seg[], lineH: number, words: TextWord[], Hs: S
       else { e.r0 = Math.min(e.r0, r); e.r1 = Math.max(e.r1, r); e.c0 = Math.min(e.c0, c); e.c1 = Math.max(e.c1, c); }
     }
     if (cells.size < 2) continue; // a framed box, not a table
+    // a table has at least two rows (a single ruled row is a signature or stamp box) and text in at least two cells
+    // (an empty ruled grid is a form or a drawing)
+    if (R < 2) continue;
+    const boxes = [...cells.values()].map((e): Box => [xs[e.c0], ys[e.r0], xs[e.c1 + 1], ys[e.r1 + 1]]);
+    if (boxes.filter((b) => words.some((w) => inBox(w.box, b))).length < 2) continue;
     let t: Table = {
       box: [x0, y0, x1, y1], rows: R, cols: C,
       cells: [...cells.values()].map((e) => ({ r: e.r0, c: e.c0, rs: e.r1 - e.r0 + 1, cs: e.c1 - e.c0 + 1,
@@ -272,13 +287,120 @@ function bandTables(bandBoxes: Box[], H: Seg[], words: TextWord[], lineH: number
   return tables;
 }
 
-/** Tables on a page, top to bottom: ruled tables first claim their area, then header-band tables fill the rest. */
+const NUMERIC = (s: string) => { const d = s.replace(/\D/g, "").length; return d > 0 && d >= 0.5 * s.replace(/\s/g, "").length; };
+const ITEM_START = /^\(?\d+(\.\d+)*[.)]?$/;
+
+/**
+ * Tables with no rules and no shaded header, from alignment alone: a run of lines that leave at least two vertical
+ * strips of whitespace ("rivers", at least half a line height wide) free in every line. The rivers' centres are the
+ * column borders. The header is the run of lines without numbers just above the first line with numbers; a line
+ * without numbers that spans three or more labels after the body has started begins a new candidate (a block of
+ * label-value pairs above a table often lines up with it). A candidate needs at least two numeric body lines. In the
+ * body, a line with words in a single column that doesn't start with an item number continues the row above (a
+ * wrapped description).
+ */
+function alignedTables(words: TextWord[], lineH: number, taken: Box[], width: number): Table[] {
+  const minGap = 0.5 * lineH, maxLead = 1.5 * lineH;
+  const free = words.filter((w) => !taken.some((t) => inBox(w.box, t)));
+  const lines = groupLines(free, lineH).map((ws) => ({
+    ws, top: Math.min(...ws.map((w) => w.box[1])), bottom: Math.max(...ws.map((w) => w.box[3])),
+    x0: Math.min(...ws.map((w) => w.box[0])), x1: Math.max(...ws.map((w) => w.box[2])),
+  })).sort((a, b) => a.top - b.top);
+  type Ln = (typeof lines)[number];
+  const labels = (l: Ln) => {
+    let n = 0, end = -Infinity;
+    for (const w of l.ws) { if (w.box[0] - end >= minGap) n++; end = Math.max(end, w.box[2]); }
+    return n;
+  };
+  const numeric = (l: Ln) => l.ws.some((w) => NUMERIC(w.text));
+  /** Free strips at least minGap wide strictly inside [x0, x1] of a busy mask (1 = some line has a word there). */
+  const strips = (busy: Uint8Array, x0: number, x1: number): [number, number][] => {
+    const out: [number, number][] = [];
+    for (let i = Math.max(0, Math.floor(x0)); i <= Math.min(width - 1, Math.ceil(x1));) {
+      if (busy[i]) { i++; continue; }
+      let j = i; while (j <= x1 && !busy[j]) j++;
+      if (j - i >= minGap && i > x0 && j < x1) out.push([i, j]);
+      i = j;
+    }
+    return out;
+  };
+  const mark = (busy: Uint8Array, l: Ln) => { for (const w of l.ws) busy.fill(1, Math.max(0, Math.floor(w.box[0])), Math.min(width, Math.ceil(w.box[2]) + 1)); };
+  const rivers = (ls: Ln[]) => {
+    const busy = new Uint8Array(width);
+    for (const l of ls) mark(busy, l);
+    return strips(busy, Math.min(...ls.map((l) => l.x0)), Math.max(...ls.map((l) => l.x1)));
+  };
+  const borders = (ls: Ln[]) => [Math.min(...ls.map((l) => l.x0)) - 2, ...rivers(ls).map(([a, b]) => (a + b) / 2), Math.max(...ls.map((l) => l.x1)) + 2];
+  const column = (xs: number[], w: TextWord) => { const x = (w.box[0] + w.box[2]) / 2; let c = 0; while (c + 2 < xs.length && x > xs[c + 1]) c++; return c; };
+  /**
+   * A column header labels every column, and none of its labels ends in ":" (that is a label-value block: "Seller :",
+   * "Date :"). Blocks of addresses and totals that happen to line up fail one or the other.
+   */
+  const isHeader = (head: Ln[], all: Ln[]) => {
+    const xs = borders(all);
+    if (xs.length < 4) return false;
+    const ws = head.flatMap((l) => l.ws);
+    return new Set(ws.map((w) => column(xs, w))).size === xs.length - 1 && !ws.some((w) => /:$/.test(w.text));
+  };
+  const tables: Table[] = [];
+  for (let i = 0; i < lines.length;) {
+    // grow a block of lines that keep at least two common rivers
+    let k = i, x0 = lines[i].x0, x1 = lines[i].x1;
+    const busy = new Uint8Array(width);
+    mark(busy, lines[i]);
+    while (k + 1 < lines.length && lines[k + 1].top - lines[k].bottom <= maxLead) {
+      const next = busy.slice(), l = lines[k + 1];
+      mark(next, l);
+      if (strips(next, Math.min(x0, l.x0), Math.max(x1, l.x1)).length < 2) break;
+      busy.set(next); x0 = Math.min(x0, l.x0); x1 = Math.max(x1, l.x1); k++;
+    }
+    // split it into header + body candidates; keep the first that holds
+    let found: { lines: Ln[]; head: number } | null = null;
+    for (let s = i; s <= k && !found;) {
+      let e = s;
+      while (e <= k && !numeric(lines[e])) e++;
+      const head = e - s;
+      let f = e;
+      while (f <= k && (numeric(lines[f]) || labels(lines[f]) < 3)) f++;
+      const body = lines.slice(e, f);
+      if (head >= 1 && body.filter(numeric).length >= 2 && isHeader(lines.slice(s, e), lines.slice(s, f))) found = { lines: lines.slice(s, f), head };
+      s = Math.max(f, s + 1);
+    }
+    if (!found) { i++; continue; }
+    const ls = found.lines, xs = borders(ls), C = xs.length - 1;
+    const colOf = (w: TextWord) => column(xs, w);
+    // rows: the header lines together, then a new row at each body line with words in two or more columns or starting
+    // with an item number; any other line continues the row above
+    const starts = [ls[0].top - 2];
+    ls.slice(found.head).forEach((l, n) => {
+      const cols = new Set(l.ws.map(colOf));
+      if (n === 0 || cols.size >= 2 || ITEM_START.test(l.ws[0].text)) starts.push(l.top - 2);
+    });
+    const bottom = ls[ls.length - 1].bottom + 4, cells: Cell[] = [];
+    starts.forEach((y0, r) => {
+      const y1 = r + 1 < starts.length ? starts[r + 1] : bottom;
+      for (let c = 0; c < C; c++) cells.push({ r, c, rs: 1, cs: 1, box: [xs[c], y0, xs[c + 1], y1] });
+    });
+    const t: Table = { box: [xs[0], starts[0], xs[C], bottom], rows: starts.length, cols: C, cells };
+    tables.push(t); taken.push(t.box);
+    i = lines.indexOf(ls[ls.length - 1]) + 1;
+  }
+  return tables;
+}
+
+/**
+ * Tables on a page, top to bottom: ruled tables first claim their area, then header-band tables, then tables found
+ * from alignment alone fill the rest.
+ */
 export function detectTables(gray: Gray, text: TextLayer, opts: TableOptions = {}): Table[] {
   const { data: g, width: w, height: h } = gray, lineH = text.lineHeight;
-  const { long: H, short: Hs } = segments(g, w, h, true, Math.round(0.035 * w));
-  const { long: V, short: Vs } = segments(g, w, h, false, Math.round(0.02 * h));
+  const T = opts.contrast ?? 12;
+  const { long: H, short: Hs } = segments(g, w, h, true, Math.round(0.035 * w), T);
+  const { long: V, short: Vs } = segments(g, w, h, false, Math.round(0.02 * h), T);
   const words = text.lines.flatMap((l) => l.words);
   const ruled = ruledTables(H, V, lineH, words, Hs, Vs, opts.list ?? false);
-  const banded = bandTables(bands(g, w, h, lineH), H, words, lineH, ruled.map((t) => t.box));
-  return [...ruled, ...banded].sort((a, b) => a.box[1] - b.box[1]);
+  const taken = ruled.map((t) => t.box);
+  const banded = bandTables(bands(g, w, h, lineH), H, words, lineH, taken);
+  const aligned = opts.aligned === false ? [] : alignedTables(words, lineH, taken, w);
+  return [...ruled, ...banded, ...aligned].sort((a, b) => a.box[1] - b.box[1]);
 }
