@@ -16,7 +16,8 @@
     "prepare": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "bench": "tsx scripts/bench.ts"
+    "bench": "tsx scripts/bench.ts",
+    "check-pages": "tsx scripts/check-pages.ts"
   },
   "devDependencies": {
     "@types/node": "^22.20.6",
