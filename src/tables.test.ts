@@ -75,13 +75,25 @@ describe("ruled tables", () => {
   const itemWords = [word("No", 120, 128), word("Item", 320, 128), word("Amount", 520, 128),
     word("1", 120, 208), word("Paper", 320, 208), word("100", 520, 208)];
 
-  it("cuts off a totals box that hangs under the right-hand columns", () => {
+  it("cuts off label-value boxes sitting on the item table", () => {
     const g = page();
     items(g);
-    for (const y of [320, 380]) g.rect(500, y, 702, y + 2, 0);
-    for (const x of [500, 600, 700]) g.rect(x, 260, x + 2, 382, 0);
-    const text = textLayer([...itemWords, word("Total", 510, 280), word("100", 610, 280), word("VAT", 510, 340), word("7", 610, 340)]);
-    expect(detectTables(g, text).map((t) => [t.rows, t.cols])).toEqual([[2, 3], [2, 2]]);
+    // two boxes side by side above the table, sharing its top line: inner lines at 390 and 410
+    g.rect(100, 20, 392, 22, 0); g.rect(410, 20, 702, 22, 0);
+    for (const x of [100, 390, 410, 700]) g.rect(x, 20, x + 2, 102, 0);
+    const text = textLayer([...itemWords, word("Name", 120, 28), word("Acme", 120, 68), word("Date", 430, 28), word("1/12", 430, 68)]);
+    expect(detectTables(g, text).map((t) => [t.rows, t.cols])).toEqual([[2, 3]]);
+  });
+
+  it("keeps a totals box under the right-hand columns in the table", () => {
+    const g = page();
+    items(g);
+    for (const y of [320, 380]) g.rect(300, y, 702, y + 2, 0);
+    for (const x of [300, 500, 700]) g.rect(x, 260, x + 2, 382, 0);
+    const text = textLayer([...itemWords, word("Total", 320, 280), word("100", 520, 280), word("VAT", 320, 340), word("7", 520, 340)]);
+    const [t, ...rest] = detectTables(g, text);
+    expect([t.rows, t.cols, rest.length]).toEqual([4, 3, 0]);
+    expect(toMarkdown(place(text, [t]))).toContain("<td>VAT</td><td>7</td>");
   });
 
   it("keeps a total row that starts at the table's left edge", () => {

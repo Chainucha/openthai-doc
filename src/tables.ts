@@ -8,7 +8,8 @@
 //    table. Grid lines come from the segment positions; between two neighbouring grid slots there is a border when
 //    a segment covers most of that edge, and slots with no border between them merge into one cell (spans).
 //    Tables stacked close together stay apart because their lines don't touch; boxes that do touch (label-value boxes
-//    on top of the item table, a totals box under it) are cut apart where the column lines change. A row with a wide
+//    on top of the item table) are cut apart where the column lines stop lining up. A totals box under the right-hand
+//    columns shares their lines and stays in the table. A row with a wide
 //    blank band inside is cut there, and the numbered lines below it (summary lines) become rows of their own.
 // 3. Header-band tables (no vertical rules, e.g. invoices): a light filled band one to three text lines high holding
 //    at least 3 separate labels. Columns are split between labels where the fewest body words cross; rows are the
@@ -131,23 +132,15 @@ function ruledTables(H: Seg[], V: Seg[], lineH: number, words: TextWord[], Hs: S
     // merge slots that have no border between them; short pieces lying on a grid line count toward its border
     const cH = [...gH, ...Hs.filter((p) => ys.some((y) => Math.abs(p.pos - y) <= 3))];
     const cV = [...gV, ...Vs.filter((p) => xs.some((x) => Math.abs(p.pos - x) <= 3))];
-    // boxes that touch share one group: label-value boxes sitting on the item table, a totals box hanging under it.
-    // Cut between two rows when their inner column lines have none in common, or when the lower row's frame starts
-    // right of the one above (a totals box under the right-hand columns; a total row that keeps the left edge and
-    // drops a right column stays in the table). Each piece then gets a grid from its own lines.
+    // boxes that touch share one group, e.g. label-value boxes sitting on the item table. Cut between two rows when
+    // their inner column lines have none in common; each piece then gets a grid from its own lines. A totals box under
+    // the right-hand columns shares their lines, so it stays in the table.
     if (split) {
       const lines = (r: number) => xs.map((_, k) => k).filter((k) => coverage(cV, xs[k], ys[r], ys[r + 1], 6) >= 0.6);
       const cuts = [0];
       for (let r = 1; r < R; r++) {
-        const a = lines(r - 1), b = lines(r);
-        if (a.length < 2 || b.length < 2) continue;
-        const ia = a.slice(1, -1), ib = b.slice(1, -1);
-        const apart = ia.length > 0 && ib.length > 0 && !ia.some((k) => ib.includes(k));
-        // the box stays open on the left down to the bottom of the group and the rule under its first row stops short
-        // too; otherwise it is a border line broken up by skew or a scan
-        const openLeft = xs[b[0]] - xs[a[0]] > lineH && coverage(cH, ys[r + 1], xs[a[0]], xs[b[0]], 6) < 0.6
-          && Array.from({ length: R - r }, (_, i) => lines(r + i)).every((l) => !l.length || xs[l[0]] > xs[a[0]] + lineH);
-        if (apart || openLeft) cuts.push(r);
+        const a = lines(r - 1).slice(1, -1), b = lines(r).slice(1, -1);
+        if (a.length && b.length && !a.some((k) => b.includes(k))) cuts.push(r);
       }
       if (cuts.length > 1) {
         cuts.push(R);
