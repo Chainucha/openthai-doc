@@ -7,11 +7,14 @@
 // 2. Ruled tables. Segments that touch form groups; a group with >= 2 horizontal and >= 2 vertical segments is a
 //    table. Grid lines come from the segment positions; between two neighbouring grid slots there is a border when
 //    a segment covers most of that edge, and slots with no border between them merge into one cell (spans).
-//    Tables stacked close together stay apart because their lines don't touch.
+//    Tables stacked close together stay apart because their lines don't touch; boxes that do touch (label-value boxes
+//    on top of the item table, a totals box under it) are cut apart where the column lines change. A row with a wide
+//    blank band inside is cut there, and the numbered lines below it (summary lines) become rows of their own.
 // 3. Header-band tables (no vertical rules, e.g. invoices): a light filled band one to three text lines high holding
-//    at least 3 separate labels. Columns are split halfway between labels; rows are the text lines below, grouped by
-//    horizontal rules when there are any, ending at a gap over 2.5 line heights. A row with text only in the first
-//    column is one cell across the table (a section or note row).
+//    at least 3 separate labels. Columns are split between labels where the fewest body words cross; rows are the
+//    text lines below, grouped by horizontal rules when there are any, ending at a gap over 2.5 line heights. With no
+//    rules, a line set tight under an item row with text in one column only joins that row (a wrapped description).
+//    A row with text only in the first column is one cell across the table (a section or note row).
 // Optional (`list`): a ruled row whose first column holds several lines each starting with an item number
 // ("1.", "1.1", "2") is split into one row per item.
 
@@ -108,8 +111,8 @@ function ruledTables(H: Seg[], V: Seg[], lineH: number, words: TextWord[], Hs: S
     (e.h ? g.H : g.V).push(e.s); groups.set(find(i), g);
   });
   const tables: Table[] = [];
-  for (const g of groups.values()) {
-    if (g.H.length < 2 || g.V.length < 2) continue;
+  const build = (g: { H: Seg[]; V: Seg[] }, split: boolean): void => {
+    if (g.H.length < 2 || g.V.length < 2) return;
     // edges: the outermost ruling lines; the line ends only where the table is open on that side (lines run on more
     // than a line height past the outermost crossing line), so a line stretched by nearby text doesn't grow the table
     const edge = (ends: number, outer: number, sign: number) => (sign * (ends - outer) > lineH ? ends : outer);
@@ -117,17 +120,49 @@ function ruledTables(H: Seg[], V: Seg[], lineH: number, words: TextWord[], Hs: S
     const x1 = edge(Math.max(...g.H.map((s) => s.b)), Math.max(...g.V.map((s) => s.pos)), 1);
     const y0 = edge(Math.min(...g.V.map((s) => s.a)), Math.min(...g.H.map((s) => s.pos)), -1);
     const y1 = edge(Math.max(...g.V.map((s) => s.b)), Math.max(...g.H.map((s) => s.pos)), 1);
-    if (y1 - y0 < 1.5 * lineH || x1 - x0 < 4 * lineH) continue;
+    if (y1 - y0 < 1.5 * lineH || x1 - x0 < 4 * lineH) return;
     let xs = cluster([x0, x1, ...g.V.map((s) => s.pos)], 10), ys = cluster([y0, y1, ...g.H.map((s) => s.pos)], 10);
     // a segment counts as a grid line only if it spans at least one whole slot (drops underlines, strike-throughs)
     const spansSlot = (s: Seg, lines: number[]) => lines.some((l, k) => k + 1 < lines.length && s.a <= l + 8 && s.b >= lines[k + 1] - 8);
     const gH = g.H.filter((s) => spansSlot(s, xs)), gV = g.V.filter((s) => spansSlot(s, ys));
     xs = cluster([x0, x1, ...gV.map((s) => s.pos)], 10); ys = cluster([y0, y1, ...gH.map((s) => s.pos)], 10);
     const R = ys.length - 1, C = xs.length - 1;
-    if (R < 1 || C < 1) continue;
+    if (R < 1 || C < 1) return;
     // merge slots that have no border between them; short pieces lying on a grid line count toward its border
     const cH = [...gH, ...Hs.filter((p) => ys.some((y) => Math.abs(p.pos - y) <= 3))];
     const cV = [...gV, ...Vs.filter((p) => xs.some((x) => Math.abs(p.pos - x) <= 3))];
+    // boxes that touch share one group: label-value boxes sitting on the item table, a totals box hanging under it.
+    // Cut between two rows when their inner column lines have none in common, or when the lower row's frame starts
+    // right of the one above (a totals box under the right-hand columns; a total row that keeps the left edge and
+    // drops a right column stays in the table). Each piece then gets a grid from its own lines.
+    if (split) {
+      const lines = (r: number) => xs.map((_, k) => k).filter((k) => coverage(cV, xs[k], ys[r], ys[r + 1], 6) >= 0.6);
+      const cuts = [0];
+      for (let r = 1; r < R; r++) {
+        const a = lines(r - 1), b = lines(r);
+        if (a.length < 2 || b.length < 2) continue;
+        const ia = a.slice(1, -1), ib = b.slice(1, -1);
+        const apart = ia.length > 0 && ib.length > 0 && !ia.some((k) => ib.includes(k));
+        // the box stays open on the left down to the bottom of the group and the rule under its first row stops short
+        // too; otherwise it is a border line broken up by skew or a scan
+        const openLeft = xs[b[0]] - xs[a[0]] > lineH && coverage(cH, ys[r + 1], xs[a[0]], xs[b[0]], 6) < 0.6
+          && Array.from({ length: R - r }, (_, i) => lines(r + i)).every((l) => !l.length || xs[l[0]] > xs[a[0]] + lineH);
+        if (apart || openLeft) cuts.push(r);
+      }
+      if (cuts.length > 1) {
+        cuts.push(R);
+        for (let k = 0; k + 1 < cuts.length; k++) {
+          const top = ys[cuts[k]], bot = ys[cuts[k + 1]];
+          const V2 = g.V.map((s) => ({ pos: s.pos, a: Math.max(s.a, top), b: Math.min(s.b, bot) })).filter((s) => s.b - s.a >= 8);
+          if (!V2.length) continue;
+          const l = Math.min(...V2.map((s) => s.pos)) - 6, r = Math.max(...V2.map((s) => s.pos)) + 6;
+          const H2 = g.H.filter((s) => s.pos >= top - 6 && s.pos <= bot + 6 && s.b > l && s.a < r)
+            .map((s) => ({ pos: s.pos, a: Math.max(s.a, l), b: Math.min(s.b, r) }));
+          build({ H: H2, V: V2 }, false);
+        }
+        return;
+      }
+    }
     const id = (r: number, c: number) => r * C + c, up = Array.from({ length: R * C }, (_, i) => i);
     const f = (i: number): number => (up[i] === i ? i : (up[i] = f(up[i])));
     for (let r = 0; r < R; r++) for (let c = 0; c < C; c++) {
@@ -140,20 +175,22 @@ function ruledTables(H: Seg[], V: Seg[], lineH: number, words: TextWord[], Hs: S
       if (!e) cells.set(k, { r0: r, r1: r, c0: c, c1: c });
       else { e.r0 = Math.min(e.r0, r); e.r1 = Math.max(e.r1, r); e.c0 = Math.min(e.c0, c); e.c1 = Math.max(e.c1, c); }
     }
-    if (cells.size < 2) continue; // a framed box, not a table
+    if (cells.size < 2) return; // a framed box, not a table
     // a table has at least two rows (a single ruled row is a signature or stamp box) and text in at least two cells
     // (an empty ruled grid is a form or a drawing)
-    if (R < 2) continue;
+    if (R < 2) return;
     const boxes = [...cells.values()].map((e): Box => [xs[e.c0], ys[e.r0], xs[e.c1 + 1], ys[e.r1 + 1]]);
-    if (boxes.filter((b) => words.some((w) => inBox(w.box, b))).length < 2) continue;
+    if (boxes.filter((b) => words.some((w) => inBox(w.box, b))).length < 2) return;
     let t: Table = {
       box: [x0, y0, x1, y1], rows: R, cols: C,
       cells: [...cells.values()].map((e) => ({ r: e.r0, c: e.c0, rs: e.r1 - e.r0 + 1, cs: e.c1 - e.c0 + 1,
         box: [xs[e.c0], ys[e.r0], xs[e.c1 + 1], ys[e.r1 + 1]] as Box })),
     };
+    t = splitSummaryRows(t, words, lineH);
     if (list) t = splitListRows(t, words, lineH);
     tables.push(t);
-  }
+  };
+  for (const g of groups.values()) build(g, true);
   return tables;
 }
 
@@ -161,19 +198,41 @@ const ITEM = /^\d+(\.\d+)*\.?$/;
 
 /** `list`: split a grid row where its first-column cell holds several lines that each start with an item number. */
 function splitListRows(t: Table, words: TextWord[], lineH: number): Table {
+  return cutRows(t, (r) => {
+    const first = t.cells.find((c) => c.r === r && c.c === 0 && c.rs === 1);
+    if (!first) return [];
+    // the first word of each visual line in the cell
+    const lines = groupLines(words.filter((w) => inBox(w.box, first.box)), lineH);
+    const starts = lines.filter((l) => ITEM.test(l[0].text) || /^\d+\.\S/.test(l[0].text)).map((l) => Math.min(...l.map((w) => w.box[1])));
+    return starts.length >= 2 ? starts.slice(1).map((s) => s - 0.2 * lineH) : [];
+  });
+}
+
+/**
+ * Summary lines written inside the last item's ruled row ("Sub Total", "หัก ณ ที่จ่าย 3%" under the item, with no
+ * rule between them): a row whose text has an empty band of at least 2.5 line heights is cut there, and below that
+ * band every line holding a number starts its own row.
+ */
+function splitSummaryRows(t: Table, words: TextWord[], lineH: number): Table {
+  return cutRows(t, (r, y0, y1) => {
+    if (y1 - y0 < 3.5 * lineH) return [];
+    const ws = words.filter((w) => inBox(w.box, [t.box[0], y0, t.box[2], y1]));
+    const lines = groupLines(ws, lineH).map((l) => ({
+      top: Math.min(...l.map((w) => w.box[1])), bot: Math.max(...l.map((w) => w.box[3])), num: l.some((w) => NUMERIC(w.text)) }));
+    const k = lines.findIndex((l, i) => i > 0 && l.top - lines[i - 1].bot >= 2.5 * lineH);
+    if (k < 0) return [];
+    const cuts = [(lines[k - 1].bot + lines[k].top) / 2];
+    for (let j = k + 1; j < lines.length; j++) if (lines[j].num) cuts.push(lines[j].top - 0.2 * lineH);
+    return cuts;
+  });
+}
+
+/** Cut grid rows at the y positions `cutsOf` gives for each row; single-row cells are cut, spanning cells stretch. */
+function cutRows(t: Table, cutsOf: (r: number, y0: number, y1: number) => number[]): Table {
   const rowsOut: { y0: number; y1: number; from: number }[] = [];
   for (let r = 0; r < t.rows; r++) {
-    const first = t.cells.find((c) => c.r === r && c.c === 0 && c.rs === 1);
-    const y0 = first?.box[1] ?? 0, y1 = first?.box[3] ?? 0;
-    const cuts: number[] = [];
-    if (first) {
-      const ws = words.filter((w) => inBox(w.box, first.box));
-      // the first word of each visual line in the cell
-      const lines = groupLines(ws, lineH);
-      const starts = lines.filter((l) => ITEM.test(l[0].text) || /^\d+\.\S/.test(l[0].text)).map((l) => Math.min(...l.map((w) => w.box[1])));
-      if (starts.length >= 2) for (const s of starts.slice(1)) cuts.push(s - 0.2 * lineH);
-    }
-    const bounds = [y0, ...cuts, y1];
+    const y0 = t.cells.find((c) => c.r === r)?.box[1] ?? 0, y1 = t.cells.find((c) => c.r + c.rs === r + 1)?.box[3] ?? y0;
+    const bounds = [y0, ...cutsOf(r, y0, y1).filter((y) => y > y0 && y < y1), y1];
     for (let k = 0; k + 1 < bounds.length; k++) rowsOut.push({ y0: bounds[k], y1: bounds[k + 1], from: r });
   }
   if (rowsOut.length === t.rows) return t;
@@ -243,7 +302,6 @@ function bandTables(bandBoxes: Box[], H: Seg[], words: TextWord[], lineH: number
       else labels.push([...w.box] as Box);
     }
     if (labels.length < 3) continue;
-    const xs = [band[0], ...labels.slice(1).map((l, k) => (labels[k][2] + l[0]) / 2), band[2]];
     // body: visual lines below the band inside its x range, until a gap over 2.5 line heights
     const below = words.filter((w) => w.box[1] >= band[3] - 2 && (w.box[0] + w.box[2]) / 2 >= band[0] && (w.box[0] + w.box[2]) / 2 <= band[2]
       && !taken.some((t) => inBox(w.box, t)));
@@ -257,6 +315,22 @@ function bandTables(bandBoxes: Box[], H: Seg[], words: TextWord[], lineH: number
     }
     if (!body.length) continue;
     const bottom = prev + 4;
+    // columns: between two neighbouring labels, in the middle of the widest stretch the fewest body words cross (a
+    // long description runs past the halfway point to the next label)
+    const flat = body.flat();
+    const xs = [band[0], ...labels.slice(1).map((l, k) => {
+      const a = Math.round(labels[k][2]), b = Math.round(l[0]);
+      if (b - a < 2) return (a + b) / 2;
+      const n = Array.from({ length: b - a }, (_, i) => flat.filter((w) => w.box[0] <= a + i && w.box[2] > a + i).length);
+      const min = Math.min(...n);
+      let best = [a, a], run = -1;
+      n.forEach((v, i) => {
+        if (v !== min) { run = -1; return; }
+        if (run < 0) run = i;
+        if (i - run > best[1] - best[0]) best = [a + run, a + i];
+      });
+      return (best[0] + best[1]) / 2;
+    }), band[2]];
     // rows: between horizontal rules spanning half the band, else one per visual line
     const rules = H.filter((s) => s.pos > band[3] + 2 && s.pos < bottom && s.b - s.a >= 0.5 * (band[2] - band[0])).map((s) => s.pos).sort((a, b) => a - b);
     const groups: TextWord[][] = [];
@@ -266,7 +340,18 @@ function bandTables(bandBoxes: Box[], H: Seg[], words: TextWord[], lineH: number
         const ws = body.flat().filter((w) => { const cy = (w.box[1] + w.box[3]) / 2; return cy > edges[k] && cy <= edges[k + 1]; });
         if (ws.length) groups.push(ws);
       }
-    } else groups.push(...body);
+    } else {
+      // no rules: one row per visual line, except a line set tight under an item row (less than half a line height
+      // apart) with text in one column only, no numbers and no item number: the description wrapping onto a new line
+      const colOf = (w: TextWord) => { const x = (w.box[0] + w.box[2]) / 2; let c = 0; while (c + 2 < xs.length && x > xs[c + 1]) c++; return c; };
+      for (const l of body) {
+        const last = groups[groups.length - 1];
+        const top = Math.min(...l.map((w) => w.box[1]));
+        if (last && top - Math.max(...last.map((w) => w.box[3])) < 0.5 * lineH && new Set(l.map(colOf)).size === 1
+          && !l.some((w) => NUMERIC(w.text)) && !ITEM_START.test(l[0].text) && new Set(last.map(colOf)).size > 1) last.push(...l);
+        else groups.push([...l]);
+      }
+    }
     const rowY = groups.map((ws, k) => [k === 0 ? band[3] : Math.min(...ws.map((w) => w.box[1])) - 2, 0]);
     rowY.forEach((y, k) => (y[1] = k + 1 < rowY.length ? rowY[k + 1][0] : bottom));
     const C = xs.length - 1, cells: Cell[] = [];
