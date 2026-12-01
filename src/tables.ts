@@ -141,6 +141,11 @@ function ruledTables(H: Seg[], V: Seg[], lineH: number, words: TextWord[], Hs: S
       else { e.r0 = Math.min(e.r0, r); e.r1 = Math.max(e.r1, r); e.c0 = Math.min(e.c0, c); e.c1 = Math.max(e.c1, c); }
     }
     if (cells.size < 2) continue; // a framed box, not a table
+    // a table has at least two rows (a single ruled row is a signature or stamp box) and text in at least two cells
+    // (an empty ruled grid is a form or a drawing)
+    if (R < 2) continue;
+    const boxes = [...cells.values()].map((e): Box => [xs[e.c0], ys[e.r0], xs[e.c1 + 1], ys[e.r1 + 1]]);
+    if (boxes.filter((b) => words.some((w) => inBox(w.box, b))).length < 2) continue;
     let t: Table = {
       box: [x0, y0, x1, y1], rows: R, cols: C,
       cells: [...cells.values()].map((e) => ({ r: e.r0, c: e.c0, rs: e.r1 - e.r0 + 1, cs: e.c1 - e.c0 + 1,
