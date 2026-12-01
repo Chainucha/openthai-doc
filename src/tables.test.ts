@@ -66,6 +66,56 @@ describe("ruled tables", () => {
     expect(detectTables(g, text)[0].rows).toBe(2);
     expect(detectTables(g, text, { list: true })[0].rows).toBe(3);
   });
+
+  // item grid: header and one item row, columns at 100 / 300 / 500 / 700
+  const items = (g: ReturnType<typeof page>) => {
+    for (const y of [100, 180, 260]) g.rect(100, y, 702, y + 2, 0);
+    for (const x of [100, 300, 500, 700]) g.rect(x, 100, x + 2, 262, 0);
+  };
+  const itemWords = [word("No", 120, 128), word("Item", 320, 128), word("Amount", 520, 128),
+    word("1", 120, 208), word("Paper", 320, 208), word("100", 520, 208)];
+
+  it("cuts off label-value boxes sitting on the item table", () => {
+    const g = page();
+    items(g);
+    // two boxes side by side above the table, sharing its top line: inner lines at 390 and 410
+    g.rect(100, 20, 392, 22, 0); g.rect(410, 20, 702, 22, 0);
+    for (const x of [100, 390, 410, 700]) g.rect(x, 20, x + 2, 102, 0);
+    const text = textLayer([...itemWords, word("Name", 120, 28), word("Acme", 120, 68), word("Date", 430, 28), word("1/12", 430, 68)]);
+    expect(detectTables(g, text).map((t) => [t.rows, t.cols])).toEqual([[2, 3]]);
+  });
+
+  it("keeps a totals box under the right-hand columns in the table", () => {
+    const g = page();
+    items(g);
+    for (const y of [320, 380]) g.rect(300, y, 702, y + 2, 0);
+    for (const x of [300, 500, 700]) g.rect(x, 260, x + 2, 382, 0);
+    const text = textLayer([...itemWords, word("Total", 320, 280), word("100", 520, 280), word("VAT", 320, 340), word("7", 520, 340)]);
+    const [t, ...rest] = detectTables(g, text);
+    expect([t.rows, t.cols, rest.length]).toEqual([4, 3, 0]);
+    expect(toMarkdown(place(text, [t]))).toContain("<td>VAT</td><td>7</td>");
+  });
+
+  it("keeps a total row that starts at the table's left edge", () => {
+    const g = page();
+    items(g);
+    g.rect(100, 320, 502, 322, 0);
+    for (const x of [100, 500]) g.rect(x, 260, x + 2, 322, 0);
+    const text = textLayer([...itemWords, word("Total", 120, 280), word("100", 520, 280)]);
+    expect(detectTables(g, text).map((t) => [t.rows, t.cols])).toEqual([[3, 3]]);
+  });
+
+  it("splits summary lines written under the item, after a blank gap, into their own rows", () => {
+    const g = page();
+    for (const y of [100, 140, 400]) g.rect(100, y, 702, y + 2, 0);
+    for (const x of [100, 300, 500, 700]) g.rect(x, 100, x + 2, 402, 0);
+    const text = textLayer([word("No", 120, 108), word("Item", 320, 108), word("Amount", 520, 108),
+      word("1", 120, 150), word("Service", 320, 150), word("100", 520, 150),
+      word("Subtotal", 320, 330), word("100", 520, 330), word("Tax", 320, 362), word("7", 520, 362)]);
+    const [t] = detectTables(g, text);
+    expect(t.rows).toBe(4);
+    expect(toMarkdown(place(text, [t]))).toContain("<tr><td></td><td>Tax</td><td>7</td></tr>");
+  });
 });
 
 describe("header-band tables", () => {
@@ -89,6 +139,15 @@ describe("header-band tables", () => {
     const md = toMarkdown(place(text, detectTables(g, text)));
     expect(md).toContain('<td colspan="3">Remark: deliver by Friday</td>');
     expect(md).toContain("<tr><td>2</td><td>Toner</td><td>250</td></tr>");
+  });
+
+  it("keeps a long description and its wrapped second line in the description cell", () => {
+    const wrap = textLayer([word("No", 120, 108), word("Description", 300, 108), word("Amount", 650, 108),
+      word("1", 120, 160), sentence("Long description text here", 300, 160), word("100", 650, 160),
+      word("continued", 300, 186)]);
+    const [t] = detectTables(g, wrap);
+    expect(t.rows).toBe(2);
+    expect(toMarkdown(place(wrap, [t]))).toContain("<tr><td>1</td><td>Long description text here continued</td><td>100</td></tr>");
   });
 
   it("needs at least three separate labels", () => {
