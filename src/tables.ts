@@ -1,0 +1,284 @@
+// Rule-based tables, no trained model: ruling lines from the page image plus the OCR's word boxes.
+//
+// 1. Ruling lines. A pixel is on a horizontal line when it is darker by T than the pixels D above and below it (a
+//    vertical line: left and right). Local contrast finds grey rules on white, black borders on dark header fills
+//    and borders on coloured fills alike, and skips the fills themselves. Runs of such pixels at least L long, with
+//    gaps up to G (a crossing line), are segments.
+// 2. Ruled tables. Segments that touch form groups; a group with >= 2 horizontal and >= 2 vertical segments is a
+//    table. Grid lines come from the segment positions; between two neighbouring grid slots there is a border when
+//    a segment covers most of that edge, and slots with no border between them merge into one cell (spans).
+//    Tables stacked close together stay apart because their lines don't touch.
+// 3. Header-band tables (no vertical rules, e.g. invoices): a light filled band one to three text lines high holding
+//    at least 3 separate labels. Columns are split halfway between labels; rows are the text lines below, grouped by
+//    horizontal rules when there are any, ending at a gap over 2.5 line heights. A row with text only in the first
+//    column is one cell across the table (a section or note row).
+// Optional (`list`): a ruled row whose first column holds several lines each starting with an item number
+// ("1.", "1.1", "2") is split into one row per item.
+
+import type { Box, Cell, Gray, Table, TextLayer, TextWord } from "./types.js";
+
+export type TableOptions = { list?: boolean };
+
+const T = 40, D = 4, G = 4;
+
+interface Seg { pos: number; a: number; b: number } // horizontal: pos = y, a..b = x; vertical: pos = x, a..b = y
+
+/** Line segments in one direction. horizontal: scan rows, contrast against pixels above/below. */
+function segments(g: Uint8Array, w: number, h: number, horizontal: boolean, minLen: number): { long: Seg[]; short: Seg[] } {
+  const [outer, inner] = horizontal ? [h, w] : [w, h];
+  const at = (o: number, i: number) => (horizontal ? g[o * w + i] : g[i * w + o]);
+  const runs: Seg[] = [];
+  for (let o = D; o < outer - D; o++) {
+    let start = -1, last = -1;
+    for (let i = 0; i <= inner; i++) {
+      const on = i < inner && at(o, i) + T < Math.min(at(o - D, i), at(o + D, i));
+      if (on) { if (start < 0) start = i; last = i; }
+      else if (start >= 0 && i - last > G) {
+        if (last - start + 1 >= 8) runs.push({ pos: o, a: start, b: last });
+        start = -1;
+      }
+    }
+  }
+  // stack runs on neighbouring rows (a line 1-4 px thick) into one segment; long and short runs separately, so text
+  // strokes never thicken or stretch a line
+  const stack = (rs: Seg[]) => {
+    const segs: (Seg & { end: number; n: number; sum: number })[] = [];
+    for (const r of rs) {
+      const s = segs.find((s) => r.pos - s.end <= 2 && r.a <= s.b && r.b >= s.a);
+      if (s) { s.a = Math.min(s.a, r.a); s.b = Math.max(s.b, r.b); s.end = r.pos; s.n++; s.sum += r.pos; }
+      else segs.push({ ...r, end: r.pos, n: 1, sum: r.pos });
+    }
+    return segs.map((s) => ({ pos: s.sum / s.n, a: s.a, b: s.b }));
+  };
+  const out = stack(runs.filter((r) => r.b - r.a + 1 >= minLen));
+  const short = stack(runs.filter((r) => r.b - r.a + 1 < minLen));
+  // join collinear pieces split by a gap a little wider than G
+  out.sort((p, q) => p.pos - q.pos || p.a - q.a);
+  const long: Seg[] = [];
+  for (const s of out) {
+    const m = long.find((m) => Math.abs(m.pos - s.pos) <= 3 && s.a - m.b <= 8 && s.b >= m.a - 8);
+    if (m) { m.a = Math.min(m.a, s.a); m.b = Math.max(m.b, s.b); } else long.push({ ...s });
+  }
+  // short pieces never make a line; they only count toward a border along an existing grid line (a line crossed by
+  // a pen mark or a highlight breaks into pieces too short to count on their own)
+  return { long, short };
+}
+
+function cluster(vals: number[], tol: number): number[] {
+  const s = [...vals].sort((a, b) => a - b), out: number[][] = [];
+  for (const v of s) {
+    const last = out[out.length - 1];
+    if (last && v - last[last.length - 1] <= tol) last.push(v); else out.push([v]);
+  }
+  return out.map((c) => c.reduce((a, b) => a + b, 0) / c.length);
+}
+
+/** Share of [a, b] covered by segments lying at pos (within tol). */
+function coverage(segs: Seg[], pos: number, a: number, b: number, tol: number): number {
+  const iv = segs.filter((s) => Math.abs(s.pos - pos) <= tol && s.b > a && s.a < b)
+    .map((s) => [Math.max(a, s.a), Math.min(b, s.b)]).sort((p, q) => p[0] - q[0]);
+  let covered = 0, cur = a;
+  for (const [x0, x1] of iv) { if (x1 > cur) { covered += x1 - Math.max(cur, x0); cur = x1; } }
+  return covered / Math.max(1, b - a);
+}
+
+function ruledTables(H: Seg[], V: Seg[], lineH: number, words: TextWord[], Hs: Seg[], Vs: Seg[], list: boolean): Table[] {
+  // groups of touching segments
+  const all = [...H.map((s) => ({ s, h: true })), ...V.map((s) => ({ s, h: false }))];
+  const parent = all.map((_, i) => i);
+  const find = (i: number): number => (parent[i] === i ? i : (parent[i] = find(parent[i])));
+  for (let i = 0; i < all.length; i++) for (let j = 0; j < all.length; j++) {
+    if (!all[i].h || all[j].h) continue;
+    const hs = all[i].s, vs = all[j].s;
+    if (vs.pos >= hs.a - 6 && vs.pos <= hs.b + 6 && hs.pos >= vs.a - 6 && hs.pos <= vs.b + 6) parent[find(i)] = find(j);
+  }
+  const groups = new Map<number, { H: Seg[]; V: Seg[] }>();
+  all.forEach((e, i) => {
+    const g = groups.get(find(i)) ?? { H: [], V: [] };
+    (e.h ? g.H : g.V).push(e.s); groups.set(find(i), g);
+  });
+  const tables: Table[] = [];
+  for (const g of groups.values()) {
+    if (g.H.length < 2 || g.V.length < 2) continue;
+    // edges: the outermost ruling lines; the line ends only where the table is open on that side (lines run on more
+    // than a line height past the outermost crossing line), so a line stretched by nearby text doesn't grow the table
+    const edge = (ends: number, outer: number, sign: number) => (sign * (ends - outer) > lineH ? ends : outer);
+    const x0 = edge(Math.min(...g.H.map((s) => s.a)), Math.min(...g.V.map((s) => s.pos)), -1);
+    const x1 = edge(Math.max(...g.H.map((s) => s.b)), Math.max(...g.V.map((s) => s.pos)), 1);
+    const y0 = edge(Math.min(...g.V.map((s) => s.a)), Math.min(...g.H.map((s) => s.pos)), -1);
+    const y1 = edge(Math.max(...g.V.map((s) => s.b)), Math.max(...g.H.map((s) => s.pos)), 1);
+    if (y1 - y0 < 1.5 * lineH || x1 - x0 < 4 * lineH) continue;
+    let xs = cluster([x0, x1, ...g.V.map((s) => s.pos)], 10), ys = cluster([y0, y1, ...g.H.map((s) => s.pos)], 10);
+    // a segment counts as a grid line only if it spans at least one whole slot (drops underlines, strike-throughs)
+    const spansSlot = (s: Seg, lines: number[]) => lines.some((l, k) => k + 1 < lines.length && s.a <= l + 8 && s.b >= lines[k + 1] - 8);
+    const gH = g.H.filter((s) => spansSlot(s, xs)), gV = g.V.filter((s) => spansSlot(s, ys));
+    xs = cluster([x0, x1, ...gV.map((s) => s.pos)], 10); ys = cluster([y0, y1, ...gH.map((s) => s.pos)], 10);
+    const R = ys.length - 1, C = xs.length - 1;
+    if (R < 1 || C < 1) continue;
+    // merge slots that have no border between them; short pieces lying on a grid line count toward its border
+    const cH = [...gH, ...Hs.filter((p) => ys.some((y) => Math.abs(p.pos - y) <= 3))];
+    const cV = [...gV, ...Vs.filter((p) => xs.some((x) => Math.abs(p.pos - x) <= 3))];
+    const id = (r: number, c: number) => r * C + c, up = Array.from({ length: R * C }, (_, i) => i);
+    const f = (i: number): number => (up[i] === i ? i : (up[i] = f(up[i])));
+    for (let r = 0; r < R; r++) for (let c = 0; c < C; c++) {
+      if (c + 1 < C && coverage(cV, xs[c + 1], ys[r], ys[r + 1], 6) < 0.6) up[f(id(r, c))] = f(id(r, c + 1));
+      if (r + 1 < R && coverage(cH, ys[r + 1], xs[c], xs[c + 1], 6) < 0.6) up[f(id(r, c))] = f(id(r + 1, c));
+    }
+    const cells = new Map<number, { r0: number; r1: number; c0: number; c1: number }>();
+    for (let r = 0; r < R; r++) for (let c = 0; c < C; c++) {
+      const k = f(id(r, c)), e = cells.get(k);
+      if (!e) cells.set(k, { r0: r, r1: r, c0: c, c1: c });
+      else { e.r0 = Math.min(e.r0, r); e.r1 = Math.max(e.r1, r); e.c0 = Math.min(e.c0, c); e.c1 = Math.max(e.c1, c); }
+    }
+    if (cells.size < 2) continue; // a framed box, not a table
+    let t: Table = {
+      box: [x0, y0, x1, y1], rows: R, cols: C,
+      cells: [...cells.values()].map((e) => ({ r: e.r0, c: e.c0, rs: e.r1 - e.r0 + 1, cs: e.c1 - e.c0 + 1,
+        box: [xs[e.c0], ys[e.r0], xs[e.c1 + 1], ys[e.r1 + 1]] as Box })),
+    };
+    if (list) t = splitListRows(t, words, lineH);
+    tables.push(t);
+  }
+  return tables;
+}
+
+const ITEM = /^\d+(\.\d+)*\.?$/;
+
+/** `list`: split a grid row where its first-column cell holds several lines that each start with an item number. */
+function splitListRows(t: Table, words: TextWord[], lineH: number): Table {
+  const rowsOut: { y0: number; y1: number; from: number }[] = [];
+  for (let r = 0; r < t.rows; r++) {
+    const first = t.cells.find((c) => c.r === r && c.c === 0 && c.rs === 1);
+    const y0 = first?.box[1] ?? 0, y1 = first?.box[3] ?? 0;
+    const cuts: number[] = [];
+    if (first) {
+      const ws = words.filter((w) => inBox(w.box, first.box));
+      // the first word of each visual line in the cell
+      const lines = groupLines(ws, lineH);
+      const starts = lines.filter((l) => ITEM.test(l[0].text) || /^\d+\.\S/.test(l[0].text)).map((l) => Math.min(...l.map((w) => w.box[1])));
+      if (starts.length >= 2) for (const s of starts.slice(1)) cuts.push(s - 0.2 * lineH);
+    }
+    const bounds = [y0, ...cuts, y1];
+    for (let k = 0; k + 1 < bounds.length; k++) rowsOut.push({ y0: bounds[k], y1: bounds[k + 1], from: r });
+  }
+  if (rowsOut.length === t.rows) return t;
+  // rebuild cells: a cell in a split row is cut into pieces when it is a single-row cell; spanning cells stretch
+  const newIdx = (r: number) => rowsOut.findIndex((x) => x.from === r);
+  const pieces = (r: number) => rowsOut.filter((x) => x.from === r).length;
+  const cells: Cell[] = [];
+  for (const c of t.cells) {
+    const n = pieces(c.r);
+    if (c.rs === 1 && n > 1) {
+      rowsOut.filter((x) => x.from === c.r).forEach((x, k) =>
+        cells.push({ r: newIdx(c.r) + k, c: c.c, rs: 1, cs: c.cs, box: [c.box[0], x.y0, c.box[2], x.y1] }));
+    } else {
+      let rs = 0; for (let r = c.r; r < c.r + c.rs; r++) rs += pieces(r);
+      cells.push({ ...c, r: newIdx(c.r), rs });
+    }
+  }
+  return { ...t, rows: rowsOut.length, cells };
+}
+
+const inBox = (b: Box, c: Box) => { const x = (b[0] + b[2]) / 2, y = (b[1] + b[3]) / 2; return x >= c[0] && x <= c[2] && y >= c[1] && y <= c[3]; };
+
+/** Group words into visual lines by vertical overlap; each line sorted left to right. */
+function groupLines(ws: TextWord[], lineH: number): TextWord[][] {
+  const lines: TextWord[][] = [];
+  for (const w of [...ws].sort((a, b) => a.box[1] - b.box[1])) {
+    const cy = (w.box[1] + w.box[3]) / 2;
+    const l = lines.find((l) => Math.abs((l[0].box[1] + l[0].box[3]) / 2 - cy) < 0.5 * lineH);
+    if (l) l.push(w); else lines.push([w]);
+  }
+  return lines.map((l) => l.sort((a, b) => a.box[0] - b.box[0]));
+}
+
+/** Light filled bands (header rows of tables without vertical rules). */
+function bands(g: Uint8Array, w: number, h: number, lineH: number): Box[] {
+  const rows: { y: number; a: number; b: number }[] = [];
+  for (let y = 0; y < h; y++) {
+    let start = -1, last = -1, fill = 0;
+    for (let x = 0; x <= w; x++) {
+      const v = x < w ? g[y * w + x] : 255, on = v < 248;
+      if (on) { if (start < 0) { start = x; fill = 0; } last = x; if (v >= 140) fill++; }
+      else if (start >= 0 && x - last > 3) {
+        if (last - start >= 0.3 * w && fill >= 0.7 * (last - start + 1)) rows.push({ y, a: start, b: last });
+        start = -1;
+      }
+    }
+  }
+  const out: { a: number; b: number; y0: number; y1: number }[] = [];
+  for (const r of rows) {
+    const o = out.find((o) => r.y - o.y1 <= 1 && Math.abs(o.a - r.a) <= 8 && Math.abs(o.b - r.b) <= 8);
+    if (o) o.y1 = r.y; else out.push({ a: r.a, b: r.b, y0: r.y, y1: r.y });
+  }
+  return out.filter((o) => o.y1 - o.y0 >= 0.8 * lineH && o.y1 - o.y0 <= 3.5 * lineH).map((o) => [o.a, o.y0, o.b, o.y1]);
+}
+
+function bandTables(bandBoxes: Box[], H: Seg[], words: TextWord[], lineH: number, taken: Box[]): Table[] {
+  const overlaps = (a: Box, b: Box) => a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
+  const tables: Table[] = [];
+  for (const band of bandBoxes) {
+    if (taken.some((t) => overlaps(t, band))) continue;
+    const head = words.filter((w) => inBox(w.box, band)).sort((a, b) => a.box[0] - b.box[0]);
+    // labels: header words merged when they overlap in x or sit closer than 0.3 line heights (a normal word gap is ~0.2)
+    const labels: Box[] = [];
+    for (const w of head) {
+      const l = labels[labels.length - 1];
+      if (l && w.box[0] - l[2] < 0.3 * lineH) { l[2] = Math.max(l[2], w.box[2]); l[1] = Math.min(l[1], w.box[1]); l[3] = Math.max(l[3], w.box[3]); }
+      else labels.push([...w.box] as Box);
+    }
+    if (labels.length < 3) continue;
+    const xs = [band[0], ...labels.slice(1).map((l, k) => (labels[k][2] + l[0]) / 2), band[2]];
+    // body: visual lines below the band inside its x range, until a gap over 2.5 line heights
+    const below = words.filter((w) => w.box[1] >= band[3] - 2 && (w.box[0] + w.box[2]) / 2 >= band[0] && (w.box[0] + w.box[2]) / 2 <= band[2]
+      && !taken.some((t) => inBox(w.box, t)));
+    const lines = groupLines(below, lineH).sort((a, b) => a[0].box[1] - b[0].box[1]);
+    const body: TextWord[][] = [];
+    let prev = band[3];
+    for (const l of lines) {
+      const top = Math.min(...l.map((w) => w.box[1]));
+      if (top - prev > 2.5 * lineH) break;
+      body.push(l); prev = Math.max(...l.map((w) => w.box[3]));
+    }
+    if (!body.length) continue;
+    const bottom = prev + 4;
+    // rows: between horizontal rules spanning half the band, else one per visual line
+    const rules = H.filter((s) => s.pos > band[3] + 2 && s.pos < bottom && s.b - s.a >= 0.5 * (band[2] - band[0])).map((s) => s.pos).sort((a, b) => a - b);
+    const groups: TextWord[][] = [];
+    if (rules.length) {
+      const edges = [band[3], ...rules, bottom];
+      for (let k = 0; k + 1 < edges.length; k++) {
+        const ws = body.flat().filter((w) => { const cy = (w.box[1] + w.box[3]) / 2; return cy > edges[k] && cy <= edges[k + 1]; });
+        if (ws.length) groups.push(ws);
+      }
+    } else groups.push(...body);
+    const rowY = groups.map((ws, k) => [k === 0 ? band[3] : Math.min(...ws.map((w) => w.box[1])) - 2, 0]);
+    rowY.forEach((y, k) => (y[1] = k + 1 < rowY.length ? rowY[k + 1][0] : bottom));
+    const C = xs.length - 1, cells: Cell[] = [];
+    for (let c = 0; c < C; c++) cells.push({ r: 0, c, rs: 1, cs: 1, box: [xs[c], band[1], xs[c + 1], band[3]] });
+    groups.forEach((ws, k) => {
+      const [y0, y1] = rowY[k];
+      const colOf = (w: TextWord) => { const x = (w.box[0] + w.box[2]) / 2; let c = 0; while (c + 1 < C && x > xs[c + 1]) c++; return c; };
+      const used = new Set(ws.map(colOf));
+      // a line of running text from the first column (no gap wider than a line height) is one cell across the table
+      const prose = groupLines(ws, lineH).every((l) => colOf(l[0]) === 0 &&
+        l.every((w, i) => i === 0 || w.box[0] - l[i - 1].box[2] < lineH));
+      if ((used.size === 1 && used.has(0)) || prose) cells.push({ r: k + 1, c: 0, rs: 1, cs: C, box: [xs[0], y0, xs[C], y1] });
+      else for (let c = 0; c < C; c++) cells.push({ r: k + 1, c, rs: 1, cs: 1, box: [xs[c], y0, xs[c + 1], y1] });
+    });
+    const t: Table = { box: [band[0], band[1], band[2], bottom], rows: groups.length + 1, cols: C, cells };
+    tables.push(t); taken.push(t.box);
+  }
+  return tables;
+}
+
+/** Tables on a page, top to bottom: ruled tables first claim their area, then header-band tables fill the rest. */
+export function detectTables(gray: Gray, text: TextLayer, opts: TableOptions = {}): Table[] {
+  const { data: g, width: w, height: h } = gray, lineH = text.lineHeight;
+  const { long: H, short: Hs } = segments(g, w, h, true, Math.round(0.035 * w));
+  const { long: V, short: Vs } = segments(g, w, h, false, Math.round(0.02 * h));
+  const words = text.lines.flatMap((l) => l.words);
+  const ruled = ruledTables(H, V, lineH, words, Hs, Vs, opts.list ?? false);
+  const banded = bandTables(bands(g, w, h, lineH), H, words, lineH, ruled.map((t) => t.box));
+  return [...ruled, ...banded].sort((a, b) => a.box[1] - b.box[1]);
+}
