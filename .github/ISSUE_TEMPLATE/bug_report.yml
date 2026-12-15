@@ -1,0 +1,33 @@
+name: Bug report
+description: A page whose tables or Markdown came out wrong
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not attach real documents with personal data. Use a synthetic or redacted page, or describe the layout.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you expected, and what you got instead.
+    validations:
+      required: true
+  - type: textarea
+    id: page
+    attributes:
+      label: Page
+      description: A synthetic or redacted page image, or a description of its layout.
+  - type: textarea
+    id: ocr
+    attributes:
+      label: OCR engine
+      description: openthai-line-ocr (which version), or another OCR.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: openthai-doc version
+    validations:
+      required: true
