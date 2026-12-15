@@ -2,6 +2,24 @@
   "name": "openthai-doc",
   "version": "0.1.0",
   "description": "Table structure and document assembly on top of OCR text: ruled and header-band tables from the page image plus the OCR's word boxes, no trained model.",
+  "keywords": [
+    "thai",
+    "ocr",
+    "table-extraction",
+    "table-structure",
+    "document-ai",
+    "markdown",
+    "browser"
+  ],
+  "author": "Chainucha",
+  "homepage": "https://github.com/Chainucha/openthai-doc#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Chainucha/openthai-doc.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Chainucha/openthai-doc/issues"
+  },
   "type": "module",
   "exports": {
     ".": {
@@ -10,7 +28,10 @@
     }
   },
   "license": "Apache-2.0",
-  "files": ["dist"],
+  "files": [
+    "dist",
+    "CHANGELOG.md"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "prepare": "tsc -p tsconfig.build.json",
